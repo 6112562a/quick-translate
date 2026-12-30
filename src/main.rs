@@ -2,6 +2,7 @@
 mod api;
 mod config;
 mod desktop;
+mod floating;
 mod ink;
 mod readings;
 mod settings;
@@ -29,55 +30,11 @@ fn logo() -> Arc<Image> {
         .clone()
 }
 
-struct Tab {
-    panel: Handle,
-}
-impl Render for Tab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(rgb(0xfafcfb))
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(0xcdece1)))
-            .child(img(logo()).size(px(44.)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, w, cx| {
-                    let tab = handle(w);
-                    let panel = this.panel;
-                    let r = tab.rect();
-                    let (x, y) = cursor();
-                    cx.spawn(async move |_, _| {
-                        let mut moved = false;
-                        while held() {
-                            let (a, b) = cursor();
-                            moved |= (x - a).abs() + (y - b).abs() > 4;
-                            if moved {
-                                tab.place(r.left + a - x, r.top + b - y, true);
-                            }
-                            Timer::after(Duration::from_millis(12)).await;
-                        }
-                        if moved {
-                            tab.dock(tab)
-                        } else {
-                            panel.restore();
-                            tab.show(false);
-                        }
-                    })
-                    .detach();
-                }),
-            )
-    }
-}
-
 #[derive(Default)]
 struct Panel {
     study: study::Study,
     input: Option<Entity<InputState>>,
-    tab: Option<Handle>,
+    tab: Option<floating::Floating>,
     pinned: bool,
     cfg: config::Config,
     settings: Option<WindowHandle<Root>>,
@@ -96,8 +53,8 @@ impl Panel {
         match cmd {
             Restore | Settings => {
                 self.idle = None;
-                if let Some(t) = self.tab {
-                    t.show(false)
+                if let Some(t) = &self.tab {
+                    t.hide()
                 }
                 handle(w).restore();
                 self.input
@@ -109,8 +66,8 @@ impl Panel {
                 }
             }
             Hide if tray::available() => {
-                if let Some(t) = self.tab {
-                    t.show(false)
+                if let Some(t) = &self.tab {
+                    t.hide()
                 }
                 self.background(w, cx);
                 handle(w).show(false);
@@ -276,43 +233,39 @@ impl Panel {
         }));
     }
     fn fold(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.background(w, cx);
         let h = handle(w);
-        if let Some(t) = self.tab {
-            t.dock(t);
-            t.show(true);
-            h.show(false);
-            return;
+        if self.tab.is_none() {
+            let (sender, receiver) = async_channel::unbounded();
+            let Some(tab) = floating::Floating::new(h, w.scale_factor(), sender) else {
+                self.status = "无法显示悬浮图标".into();
+                cx.notify();
+                return;
+            };
+            self.tab = Some(tab);
+            cx.spawn_in(w, async move |this, cx| {
+                while let Ok(event) = receiver.recv().await {
+                    if this
+                        .update_in(cx, |p, w, cx| match event {
+                            floating::Event::Open => p.tray_action(tray::Command::Restore, w, cx),
+                            floating::Event::Moved(position) => {
+                                p.cfg.tab_position = Some(position);
+                                if let Err(error) = p.cfg.save() {
+                                    p.status = error;
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
-        let scale = w.scale_factor();
-        cx.defer_in(w, move |p, _, cx| {
-            let mut tab = None;
-            let bounds = Bounds::centered(None, size(px(52.), px(52.)), cx);
-            let opened = cx.open_window(
-                WindowOptions {
-                    titlebar: None,
-                    kind: WindowKind::PopUp,
-                    focus: false,
-                    show: false,
-                    is_resizable: false,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |w, cx| {
-                    tab = Some(handle(w));
-                    tray::set_icons(handle(w));
-                    w.on_window_should_close(cx, close_to_tray);
-                    cx.new(|_| Tab { panel: h })
-                },
-            );
-            if let (Ok(_), Some(t)) = (opened, tab) {
-                p.tab = Some(t);
-                t.size_tab(scale);
-                t.dock(h);
-                t.show(true);
-                h.show(false);
-            }
-        });
+        self.background(w, cx);
+        self.tab.as_ref().unwrap().show(h, self.cfg.tab_position);
+        h.show(false);
     }
 }
 fn action(id: &'static str, title: &'static str) -> Stateful<Div> {

@@ -3,7 +3,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::*,
-    UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*},
+    UI::WindowsAndMessaging::*,
 };
 
 #[derive(Clone, Copy)]
@@ -20,17 +20,6 @@ pub fn cursor() -> (i32, i32) {
         GetCursorPos(&mut p);
         (p.x, p.y)
     }
-}
-pub fn held() -> bool {
-    unsafe { GetAsyncKeyState(1) < 0 }
-}
-fn snap(x: i32, y: i32, max_x: i32, max_y: i32) -> (i32, i32) {
-    let x = x.clamp(0, max_x);
-    let y = y.clamp(0, max_y);
-    [(0, y), (max_x, y), (x, 0), (x, max_y)]
-        .into_iter()
-        .min_by_key(|(a, b)| (x - a).abs() + (y - b).abs())
-        .unwrap()
 }
 impl Handle {
     pub fn visible(self) -> bool {
@@ -58,7 +47,7 @@ impl Handle {
             r
         }
     }
-    fn work(self) -> RECT {
+    pub(crate) fn work(self) -> RECT {
         unsafe {
             let mut m = MONITORINFO::default();
             m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -102,34 +91,6 @@ impl Handle {
             .clamp(area.top, (area.bottom - height).max(area.top));
         self.place(x, y, pin);
     }
-    pub fn dock(self, anchor: Handle) {
-        let r = self.rect();
-        let a = anchor.rect();
-        let work = anchor.work();
-        let mx = (work.right - work.left - (r.right - r.left)).max(0);
-        let my = (work.bottom - work.top - (r.bottom - r.top)).max(0);
-        let (x, y) = snap(
-            (a.left + a.right - r.right + r.left) / 2 - work.left,
-            (a.top + a.bottom - r.bottom + r.top) / 2 - work.top,
-            mx,
-            my,
-        );
-        self.place(work.left + x, work.top + y, true);
-    }
-    pub fn size_tab(self, scale: f32) {
-        let side = (52.0 * scale).round() as i32;
-        unsafe {
-            SetWindowPos(
-                self.raw(),
-                HWND_TOPMOST,
-                0,
-                0,
-                side,
-                side,
-                SWP_NOMOVE | SWP_NOACTIVATE,
-            );
-        }
-    }
     pub fn show(self, yes: bool) {
         unsafe {
             ShowWindowAsync(self.raw(), if yes { SW_SHOW } else { SW_HIDE });
@@ -146,11 +107,4 @@ pub fn trim_idle_pages() {
     unsafe {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
-}
-#[test]
-fn closest_edge() {
-    assert_eq!(snap(-5, 70, 200, 200), (0, 70));
-    assert_eq!(snap(190, 90, 200, 200), (200, 90));
-    assert_eq!(snap(70, 9, 200, 200), (70, 0));
-    assert_eq!(snap(80, 205, 200, 200), (80, 200));
 }

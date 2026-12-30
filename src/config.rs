@@ -18,6 +18,8 @@ pub struct Profile {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub tab_position: Option<(i32, i32)>,
     #[serde(default = "study_default")]
     pub study: bool,
     pub profiles: [Profile; 4],
@@ -31,6 +33,7 @@ fn study_default() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            tab_position: None,
             study: study_default(),
             profiles: [
                 ("https://api.deepseek.com", "deepseek-flash"),

@@ -1,9 +1,10 @@
 [package]
 name = "quick-translate"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 flate2 = "1"
 lyon = "1"
 gpui = "=0.2.2"
