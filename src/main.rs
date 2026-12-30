@@ -3,6 +3,7 @@ mod api;
 mod config;
 mod desktop;
 mod floating;
+mod history;
 mod ink;
 mod readings;
 mod settings;
@@ -14,6 +15,7 @@ use gpui::{Window, prelude::*, *};
 use gpui_component::{
     Root,
     input::{Input, InputEvent, InputState},
+    text::TextView,
 };
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -39,6 +41,7 @@ struct Panel {
     cfg: config::Config,
     settings: Option<WindowHandle<Root>>,
     menu: Option<bool>,
+    history: Option<history::View>,
     output: String,
     status: String,
     seq: u64,
@@ -111,19 +114,15 @@ impl Panel {
             return Err("请将长文本分段翻译".into());
         }
         let id = self.cfg.active;
-        if id == config::LOCAL {
-            self.output =
-                translate::local(&text).ok_or("本地未收录，试试 Hello 或切换 AI 服务。")?;
-            return Ok(());
-        }
         // Settings changes clear the cache before the new model, address or prompt is used.
-        let k = (id, self.cfg.mode, text);
+        let k = (id, if self.cfg.uses_ai() { self.cfg.mode } else { 0 }, text);
         if let Some((_, v)) = self.cache.iter().find(|(key, _)| key == &k) {
             self.output = v.clone();
             self.status = "缓存".into();
+            self.record_history(&k.2);
             return Ok(());
         }
-        let secret = match self.cfg.profiles[id].secret(id) {
+        let secret = match self.cfg.profile(id).secret(id) {
             Ok(v) => v,
             Err(_) if id == 3 => String::new(),
             Err(e) => return Err(e),
@@ -145,6 +144,7 @@ impl Panel {
                         }
                         api::Event::Done => {
                             p.job = None;
+                            p.record_history(&k.2);
                             if p.output.len() <= 65536 {
                                 if p.cache.len() >= 32 {
                                     p.cache.pop_front();
@@ -168,6 +168,21 @@ impl Panel {
         })
         .detach();
         Ok(())
+    }
+    fn record_history(&mut self, source: &str) {
+        if self.output.trim().is_empty() {
+            return;
+        }
+        let service = config::NAMES[self.cfg.active];
+        let mode = self.cfg.uses_ai().then(|| config::MODES[self.cfg.mode]);
+        match history::record(source, &self.output, service, mode) {
+            Ok(entries) => {
+                if let Some(view) = &mut self.history {
+                    view.entries = entries;
+                }
+            }
+            Err(error) => self.status = error,
+        }
     }
     fn choose(&mut self, mode: bool, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.invalidate();
@@ -282,18 +297,34 @@ fn action(id: &'static str, title: &'static str) -> Stateful<Div> {
         .hover(|d| d.bg(rgb(0xdcefe9)))
         .child(title)
 }
+fn translation_html(text: &str) -> String {
+    let mut html = String::from("<p>");
+    for ch in text.chars() {
+        match ch {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '\r' => {}
+            '\n' => html.push_str("<br>"),
+            _ => html.push(ch),
+        }
+    }
+    html.push_str("</p>");
+    html
+}
+
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input = self.input.as_ref().unwrap();
         let value = input.read(cx).value();
-        let local = self.cfg.active == config::LOCAL;
-        let row = if self.cfg.study && self.menu.is_none() {
+        let ai = self.cfg.uses_ai();
+        let row = if self.cfg.study && self.menu.is_none() && self.history.is_none() {
             self.study
                 .row(&value, &self.output, w.viewport_size().width.into(), cx)
         } else {
             None
         };
-        let direction = if !local && self.cfg.mode == 4 {
+        let direction = if ai && self.cfg.mode == 4 {
             "英文润色"
         } else if value.trim().is_empty() {
             "中文 ⇄ 英语"
@@ -304,18 +335,18 @@ impl Render for Panel {
         };
         let hint = if !self.status.is_empty() {
             self.status.clone()
-        } else if self.menu.is_some() && !local {
+        } else if self.menu.is_some() && ai {
             self.cfg.profiles[self.cfg.active].model.clone()
         } else if row.is_some() {
             "点击下方汉字查看笔顺，按回车翻译。".into()
-        } else if !local {
+        } else if ai {
             format!(
                 "{} · {}\n按回车发送原文。首次使用请先配置密钥。",
                 config::NAMES[self.cfg.active],
                 self.cfg.profiles[self.cfg.active].model
             )
         } else {
-            "试试「你好」或「Good morning」".into()
+            "百度通用文本翻译\n首次使用请在设置中填写 APP ID 和密钥。".into()
         };
         let wide = w.viewport_size().width >= px(640.);
 
@@ -386,6 +417,21 @@ impl Render for Panel {
                         .hover(|d| d.bg(rgb(0xfce5db)).text_color(rgb(0x943517)))
                         .on_click(|_, _, cx| cx.quit()),
                 );
+        let layout = div()
+            .size_full()
+            .bg(rgb(0xfafcfb))
+            .text_color(rgb(0x203f3c))
+            .font_family("Microsoft YaHei UI")
+            .text_sm()
+            .flex()
+            .flex_col()
+            .p_4()
+            .pt_2()
+            .gap_2()
+            .child(header);
+        if let Some(history) = &self.history {
+            return layout.child(history.render(w, cx));
+        }
         let source = div()
             .flex()
             .flex_col()
@@ -432,18 +478,32 @@ impl Render for Panel {
                         "译文"
                     })
                     .when(!self.output.is_empty(), |d| {
-                        d.child(action("copy", "复制").on_click(cx.listener(|p, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(p.output.clone()));
-                        })))
+                        d.child(
+                            action("copy", "复制全文").on_click(cx.listener(|p, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(p.output.clone()));
+                            })),
+                        )
                     }),
+            )
+            .when(
+                !self.output.is_empty() && !self.status.is_empty() && self.status != "缓存",
+                |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x895015))
+                            .child(self.status.clone()),
+                    )
+                },
             )
             .child(div().id("out").flex_1().overflow_y_scroll().when_else(
                 self.output.is_empty(),
                 |d| d.text_color(rgb(0x52716c)).text_sm().child(hint),
                 |d| {
-                    d.text_lg()
-                        .text_color(rgb(0x153e39))
-                        .child(self.output.clone())
+                    d.text_lg().text_color(rgb(0x153e39)).child(
+                        TextView::html("translation-text", translation_html(&self.output), w, cx)
+                            .selectable(true),
+                    )
                 },
             ));
 
@@ -455,8 +515,15 @@ impl Render for Panel {
             .rounded_md()
             .p_1();
         if let Some(mode) = self.menu {
-            let labels: &[&str] = if mode { &config::MODES } else { &config::NAMES };
-            for (i, &label) in labels.iter().enumerate() {
+            let items: Vec<_> = if mode {
+                config::MODES.iter().copied().enumerate().collect()
+            } else {
+                config::SERVICES
+                    .iter()
+                    .map(|&i| (i, config::NAMES[i]))
+                    .collect()
+            };
+            for (i, label) in items {
                 choices = choices.child(
                     action(label, label)
                         .when(mode, |d| d.w(relative(0.31)).justify_center())
@@ -487,7 +554,7 @@ impl Render for Panel {
                         cx.notify()
                     })),
             )
-            .when(!local, |d| {
+            .when(ai, |d| {
                 d.child(
                     action("mode", config::MODES[self.cfg.mode])
                         .child(" ▾")
@@ -522,23 +589,20 @@ impl Render for Panel {
                     )
                     .child(div().w(px(1.)).h(px(16.)).bg(rgb(0xd8e4e0)))
                     .child(
+                        action("history", "历史").on_click(cx.listener(|p, _, w, cx| {
+                            p.menu = None;
+                            p.history = Some(history::View::open());
+                            w.blur();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         action("settings", "设置")
                             .font_weight(FontWeight::SEMIBOLD)
                             .on_click(cx.listener(|p, _, _, cx| p.open_settings(cx))),
                     ),
             );
-        div()
-            .size_full()
-            .bg(rgb(0xfafcfb))
-            .text_color(rgb(0x203f3c))
-            .font_family("Microsoft YaHei UI")
-            .text_sm()
-            .flex()
-            .flex_col()
-            .p_4()
-            .pt_2()
-            .gap_2()
-            .child(header)
+        layout
             .child(
                 div()
                     .flex_1()

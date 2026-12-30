@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use windows_sys::Win32::Security::Credentials::*;
-pub const NAMES: [&str; 5] = ["DeepSeek", "阿里百炼", "OpenAI", "自定义", "本地短句"];
+pub const NAMES: [&str; 6] = ["DeepSeek", "阿里百炼", "OpenAI", "自定义", "", "百度翻译"];
 pub const MODES: [&str; 6] = [
     "通用翻译",
     "技术文档",
@@ -10,7 +10,8 @@ pub const MODES: [&str; 6] = [
     "英文润色",
     "自定义",
 ];
-pub const LOCAL: usize = 4;
+pub const BAIDU: usize = 5;
+pub const SERVICES: [usize; 5] = [0, 1, 2, 3, BAIDU];
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub url: String,
@@ -18,6 +19,8 @@ pub struct Profile {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub baidu_app_id: String,
     #[serde(default)]
     pub tab_position: Option<(i32, i32)>,
     #[serde(default = "study_default")]
@@ -33,6 +36,7 @@ fn study_default() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            baidu_app_id: String::new(),
             tab_position: None,
             study: study_default(),
             profiles: [
@@ -55,27 +59,48 @@ impl Default for Config {
     }
 }
 impl Config {
-    fn path() -> Result<PathBuf, String> {
+    pub fn uses_ai(&self) -> bool {
+        self.active < self.profiles.len()
+    }
+
+    pub fn profile(&self, id: usize) -> Profile {
+        if id == BAIDU {
+            Profile {
+                url: self.baidu_app_id.clone(),
+                model: String::new(),
+            }
+        } else {
+            self.profiles[id].clone()
+        }
+    }
+    pub(crate) fn data_path(file: &str) -> Result<PathBuf, String> {
         Ok(
             PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法定位本地配置目录")?)
                 .join("QuickTranslate")
-                .join("config.json"),
+                .join(file),
         )
     }
     pub fn load() -> Result<Self, String> {
-        let path = Self::path()?;
+        let path = Self::data_path("config.json")?;
         if !path.exists() {
             return Ok(Self::default());
         }
-        let cfg: Self = serde_json::from_slice(&fs::read(path).map_err(|_| "无法读取配置")?)
-            .map_err(|_| "配置格式异常，请重新设置")?;
-        if cfg.active > NAMES.len() - 1 || cfg.mode >= MODES.len() {
+        Self::decode(&fs::read(path).map_err(|_| "无法读取配置")?)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut cfg: Self =
+            serde_json::from_slice(bytes).map_err(|_| "配置格式异常，请重新设置")?;
+        // Version 0.5.0 used slot 4 for the retired offline phrase list.
+        if cfg.active == 4 {
+            cfg.active = Self::default().active;
+        }
+        if !SERVICES.contains(&cfg.active) || cfg.mode >= MODES.len() {
             return Err("配置选项无效".into());
         }
         Ok(cfg)
     }
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path()?;
+        let path = Self::data_path("config.json")?;
         fs::create_dir_all(path.parent().unwrap()).map_err(|_| "无法创建配置目录")?;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap()).map_err(|_| "无法写入配置")?;
@@ -83,6 +108,13 @@ impl Config {
     }
 }
 impl Profile {
+    pub fn baidu_app_id(&self) -> Result<&str, String> {
+        let id = self.url.trim();
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("请填写百度通用文本翻译的数字 APP ID".into());
+        }
+        Ok(id)
+    }
     pub fn endpoint(&self) -> Result<String, String> {
         if self.model.trim().is_empty() {
             return Err("请填写模型名称".into());
@@ -112,6 +144,11 @@ impl Profile {
         }
     }
     fn target(&self, id: usize) -> Result<Vec<u16>, String> {
+        if id == BAIDU {
+            return Ok(format!("QuickTranslate/Baidu/{}\0", self.baidu_app_id()?)
+                .encode_utf16()
+                .collect());
+        }
         // Credential names are case insensitive, URL paths may be case sensitive.
         let suffix: String = self
             .endpoint()?
@@ -127,6 +164,9 @@ impl Profile {
         let mut ptr = std::ptr::null_mut();
         unsafe {
             if CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+                if id == BAIDU {
+                    return Err("请在设置中填写此 APP ID 的百度翻译密钥".into());
+                }
                 return Err("请先在设置中填写此地址的 API Key".into());
             }
             let entry = &*ptr;
@@ -208,7 +248,14 @@ fn upgrade_legacy_settings() {
     let mut previous = serde_json::to_value(Config::default()).unwrap();
     previous.as_object_mut().unwrap().remove("study");
     previous["active"] = serde_json::json!(2);
-    let cfg: Config = serde_json::from_value(previous).unwrap();
+    let cfg = Config::decode(&serde_json::to_vec(&previous).unwrap()).unwrap();
     assert!(cfg.study);
     assert_eq!(cfg.active, 2);
+    previous["active"] = serde_json::json!(4);
+    assert_eq!(
+        Config::decode(&serde_json::to_vec(&previous).unwrap())
+            .unwrap()
+            .active,
+        0
+    );
 }

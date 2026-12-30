@@ -1,5 +1,5 @@
 use super::*;
-use config::{Config, NAMES, Profile};
+use config::{BAIDU, Config, NAMES, Profile};
 
 struct Settings {
     owner: WeakEntity<Panel>,
@@ -25,7 +25,7 @@ impl Settings {
         self.reset();
         self.selected = id;
         let cfg = &self.owner.upgrade().unwrap().read(cx).cfg.clone();
-        let profile = &cfg.profiles[id];
+        let profile = cfg.profile(id);
         self.url
             .update(cx, |i, cx| i.set_value(profile.url.clone(), w, cx));
         self.model
@@ -47,7 +47,12 @@ impl Settings {
             url: get(&self.url),
             model: get(&self.model),
         };
-        profile.endpoint()?;
+        if id == BAIDU {
+            cfg.baidu_app_id = profile.baidu_app_id()?.to_owned();
+        } else {
+            profile.endpoint()?;
+            cfg.profiles[id] = profile.clone();
+        }
         let typed = get(&self.key);
         let key = if typed.is_empty() {
             match profile.secret(id) {
@@ -58,9 +63,10 @@ impl Settings {
         } else {
             typed.clone()
         };
-        cfg.profiles[id] = profile;
         cfg.active = id;
-        cfg.prompt = get(&self.prompt);
+        if id != BAIDU {
+            cfg.prompt = get(&self.prompt);
+        }
         if test {
             cfg.mode = 0;
             let (task, rx) = api::start(&cfg, key, "Hello")?;
@@ -87,7 +93,7 @@ impl Settings {
             .detach();
         } else {
             if !typed.is_empty() {
-                cfg.profiles[id].store(id, &typed)?
+                profile.store(id, &typed)?
             }
             cfg.save()?;
             self.owner
@@ -106,9 +112,15 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tabs = div().flex().gap_1();
-        for i in 0..4 {
+        for (i, tab) in [
+            (0, "ds"),
+            (1, "ali"),
+            (2, "oa"),
+            (3, "other"),
+            (BAIDU, "baidu"),
+        ] {
             tabs = tabs.child(
-                action(["ds", "ali", "oa", "other"][i], NAMES[i])
+                action(tab, NAMES[i])
                     .when(self.selected == i, |d| {
                         d.bg(rgb(0xd7efe7)).font_weight(FontWeight::BOLD)
                     })
@@ -140,17 +152,28 @@ impl Render for Settings {
                     .child("翻译服务"),
             )
             .child(tabs)
-            .child(field("API 地址 · 仅填写可信服务", &self.url))
-            .child(field("模型名称", &self.model))
-            .child(field("API Key · 保存在 Windows 凭据管理器", &self.key))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child("自定义翻译提示词 · 各服务共用")
-                    .child(Input::new(&self.prompt).h(px(76.))),
-            )
+            .when(self.selected == BAIDU, |d| {
+                d.child(field("百度通用文本翻译 APP ID", &self.url))
+                    .child(field("百度翻译密钥 · 保存在 Windows 凭据管理器", &self.key))
+                    .child(
+                        div().text_xs().text_color(rgb(0x506c68)).child(
+                            "请先在百度翻译开放平台开通通用文本翻译。免费额度以账户套餐为准。",
+                        ),
+                    )
+            })
+            .when(self.selected != BAIDU, |d| {
+                d.child(field("API 地址 · 仅填写可信服务", &self.url))
+                    .child(field("模型名称", &self.model))
+                    .child(field("API Key · 保存在 Windows 凭据管理器", &self.key))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child("自定义翻译提示词 · 各服务共用")
+                            .child(Input::new(&self.prompt).h(px(76.))),
+                    )
+            })
             .child(
                 div()
                     .text_xs()
@@ -214,12 +237,8 @@ pub fn open(
     pinned: bool,
     cx: &mut App,
 ) -> Option<WindowHandle<Root>> {
-    let id = if cfg.active == config::LOCAL {
-        0
-    } else {
-        cfg.active
-    };
-    let profile = &cfg.profiles[id];
+    let id = cfg.active;
+    let profile = cfg.profile(id);
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -253,9 +272,9 @@ pub fn open(
                         .masked(secret)
                 })
             };
-            let url = field(profile.url.clone(), "https://…/v1", false, w, cx);
+            let url = field(profile.url.clone(), "输入地址或百度 APP ID", false, w, cx);
             let model = field(profile.model.clone(), "模型 ID", false, w, cx);
-            let key = field(String::new(), "留空沿用此地址已保存的密钥", true, w, cx);
+            let key = field(String::new(), "留空沿用已保存的密钥", true, w, cx);
             let prompt = cx.new(|cx| {
                 InputState::new(w, cx)
                     .multi_line(true)

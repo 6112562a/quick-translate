@@ -1,4 +1,8 @@
-use crate::{config::Config, translate::chinese};
+use crate::{
+    config::{BAIDU, Config},
+    translate::chinese,
+};
+use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::{sync::OnceLock, time::Duration};
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -27,11 +31,49 @@ pub fn start(
             .build()
             .unwrap()
     });
-    let url = cfg.profiles[cfg.active].endpoint()?;
-    let body = request(cfg, text)?;
+    let service = if cfg.active == BAIDU {
+        if text.len() > 6000 {
+            return Err("百度翻译单次最多支持 6000 字节，请分段翻译".into());
+        }
+        let app_id = cfg.profile(BAIDU).baidu_app_id()?.to_owned();
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string();
+        let signature = baidu_signature(&app_id, text, &salt, &key);
+        let target = if chinese(text) { "en" } else { "zh" };
+        Service::Baidu([
+            ("q", text.to_owned()),
+            ("from", "auto".into()),
+            ("to", target.into()),
+            ("appid", app_id),
+            ("salt", salt),
+            ("sign", signature),
+        ])
+    } else if cfg.uses_ai() {
+        Service::Chat {
+            url: cfg.profiles[cfg.active].endpoint()?,
+            body: request(cfg, text)?,
+            key,
+        }
+    } else {
+        return Err("当前服务不需要在线请求".into());
+    };
     let (tx, rx) = async_channel::bounded(128);
     let task = runtime.spawn(async move {
-        let result = stream(url, key, body, &tx).await;
+        let result = match service {
+            Service::Chat { url, body, key } => stream(url, key, body, &tx).await,
+            Service::Baidu(form) => {
+                async {
+                    let text = baidu_translate(&form).await?;
+                    tx.send(Event::Text(text))
+                        .await
+                        .map_err(|_| "已取消".to_string())
+                }
+                .await
+            }
+        };
         let _ = tx
             .send(match result {
                 Ok(()) => Event::Done,
@@ -40,6 +82,95 @@ pub fn start(
             .await;
     });
     Ok((Job(task), rx))
+}
+enum Service {
+    Chat {
+        url: String,
+        body: Value,
+        key: String,
+    },
+    Baidu([(&'static str, String); 6]),
+}
+
+fn baidu_signature(app_id: &str, text: &str, salt: &str, key: &str) -> String {
+    let mut digest = Md5::new();
+    for part in [app_id, text, salt, key] {
+        digest.update(part.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+async fn baidu_translate(form: &[(&str, String)]) -> Result<String, String> {
+    let response = http_client()?
+        .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
+        .form(form)
+        .send()
+        .await
+        .map_err(network)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "百度翻译服务暂不可用（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "百度翻译返回了无法识别的内容")?;
+    parse_baidu(&body)
+}
+
+fn parse_baidu(body: &Value) -> Result<String, String> {
+    if let Some(error) = body.get("error_code") {
+        let code = error
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        let hint = match code.as_str() {
+            "52000" => None,
+            "52001" | "52002" => Some("请求超时或系统暂不可用"),
+            "52003" | "54001" => Some("请检查 APP ID 和密钥"),
+            "54003" | "54005" => Some("请求过于频繁，请稍后再试"),
+            "54004" => Some("账户余额或调用额度不足"),
+            "58000" | "58002" | "90107" => Some("请确认已开通通用文本翻译且当前账号有调用权限"),
+            _ => Some("百度翻译请求失败"),
+        };
+        if let Some(hint) = hint {
+            let code = if code.len() <= 12 && code.bytes().all(|v| v.is_ascii_digit()) {
+                code.as_str()
+            } else {
+                "未知"
+            };
+            return Err(format!("{hint}（百度 {code}）"));
+        }
+    }
+    let text = body["trans_result"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(|line| line["dst"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|text| !text.trim().is_empty());
+    text.ok_or_else(|| "百度翻译没有返回译文".into())
+}
+
+#[test]
+fn baidu_signing_and_response() {
+    assert_eq!(
+        baidu_signature("2015063000000001", "apple", "1435660288", "12345678"),
+        "f89f9594663708c1605f3d736d01d2d4",
+    );
+    let body = json!({"trans_result": [{"dst": "Hello"}, {"dst": "World"}]});
+    assert_eq!(parse_baidu(&body).unwrap(), "Hello\nWorld");
+    let rate_limit = json!({"error_code": "54003", "error_msg": "REQUEST_LIMIT_EXCEEDED"});
+    assert!(
+        parse_baidu(&rate_limit)
+            .unwrap_err()
+            .contains("请求过于频繁")
+    );
 }
 fn request(cfg: &Config, text: &str) -> Result<Value, String> {
     let style = match cfg.mode {
@@ -79,18 +210,22 @@ fn network(e: reqwest::Error) -> String {
     }
     .into()
 }
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(network)
+}
+
 async fn stream(
     url: String,
     key: String,
     body: Value,
     tx: &async_channel::Sender<Event>,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(network)?;
+    let client = http_client()?;
     let mut req = client.post(url).json(&body);
     if !key.is_empty() {
         req = req.bearer_auth(key)

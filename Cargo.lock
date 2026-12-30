@@ -4348,7 +4348,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-translate"
-version = "0.4.1"
+version = "0.5.1"
 dependencies = [
  "async-channel 2.5.0",
  "flate2",
@@ -4356,6 +4356,7 @@ dependencies = [
  "gpui-component",
  "image",
  "lyon",
+ "md-5",
  "raw-window-handle",
  "reqwest",
  "serde",
